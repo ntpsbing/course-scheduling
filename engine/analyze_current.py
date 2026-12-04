@@ -168,7 +168,7 @@ def homeroom_metrics(CL, TS, hr):
             avg = sum(r["own"] + r["outside"] for r in rows) / len(rows)
             for r in rows:
                 r["vs_avg"] = round(r["own"] + r["outside"] - avg, 1)
-                r["score"] = 60 + 5 * len(r["free_half"]) + (5 if r["fri_free"] else 0) + 2 * r["first_free"] - 3 * r["vs_avg"]
+                r["score"] = 60 + 5 * len(r["free_half"]) + (5 if r["fri_free"] else 0) + 2 * r["first_free"]   # 導師自己多上是自願的（12/4 Bing 確認），不扣分
     return out
 
 
@@ -299,7 +299,7 @@ def summary(T, H, plan, iss):
         "【結論】",
         f"・全校 {len(H)} 班、科任課表上共 {len(T)} 位老師（每週 {FULLTIME} 節以上的專任科任 {len(full)} 位）。",
         f"・高年級（含藝才班有星期五下午課的班）{len(hi)} 班中，有 {len(fri)} 班的導師「星期五下午整個是科任」＝今年拿到這個好時段；明年這幾位導師的順位往後。",
-        f"・同年級的導師，自己要上的節數不一樣：差距最大的年級差到 {max(max(r['own'] + r['outside'] for r in H if r['cls'][0] == str(g)) - min(r['own'] + r['outside'] for r in H if r['cls'][0] == str(g)) for g in plan)} 節（多半是導師自己上生活美勞／音樂、視覺、健康）。是自願還是被分配，明年配課前要先問清楚，再寫進公平紀錄。",
+        f"・同年級的導師，自己要上的節數不一樣：差距最大的年級差到 {max(max(r['own'] + r['outside'] for r in H if r['cls'][0] == str(g)) - min(r['own'] + r['outside'] for r in H if r['cls'][0] == str(g)) for g in plan)} 節（多半是導師自己上生活美勞／音樂、視覺、健康）。Bing 12/4 確認：這是導師自願，不算進公平紀錄。",
         f"・專任科任中，有 {len(multi)} 位教超過 2 種科目或 3 個年段（116 學年度規則：最多 2 種科目、2 個年段）。",
         f"・兩份課表（依老師／依班級）有 {sum(1 for i in iss if i[0] == '高')} 筆「高」優先的不一致，請先看「5 課表資料問題」。",
         "",
@@ -342,7 +342,7 @@ def write(T, H, plan, iss, out):
     sheet(wb, "2 導師公平紀錄",
           "來源：主資料庫「課表資料_班級」。導師自己上＝本班由導師上的節數＋到別班兼課。科任節數＝本班由別的老師上的節數（導師可以休息或處理班務）。"
           "好時段：①整個半天都是科任（只算本班有課的半天）②星期五下午整個是科任（只有高年級／有星期五下午課的班）。和同年級平均比：正數＝自己上得比同年級多。"
-          "暫定分數＝60＋5×整個半天空＋5×星期五下午空＋2×第1節空的天數−3×和同年級平均比。灰底＝今年拿到星期五下午。",
+          "暫定分數＝60＋5×整個半天空＋5×星期五下午空＋2×第1節空的天數（導師自願多上的節數不扣分）。灰底＝今年拿到星期五下午。",
           ["班級", "導師", "本班每週節數", "導師自己上", "到別班兼課", "科任節數", "和同年級平均比", "導師自己上的科目", "科任上的科目", "整個半天都是科任", "星期五下午整個是科任", "第1節是科任的天數", "暫定分數"],
           [[r["cls"], r["name"], r["total"], r["own"], r["outside"], r["kr"], r["vs_avg"], fmt_counter(r["own_subj"]), fmt_counter(r["kr_subj"]),
             "、".join(r["free_half"]) or "—", {True: "有", False: "沒有", None: "（無此時段）"}[r["fri_free"]], r["first_free"], round(r["score"], 1)] for r in H],
