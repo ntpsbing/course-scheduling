@@ -209,8 +209,9 @@ def issues(CL, TS, hr):
             continue
         same = [y for y in v if y["t"] == x["t"]]
         if not same:
-            lvl = "低" if x["s"].startswith("專業課程") and v[0]["s"] == "專業課程" else "高"
-            kind = "藝才班專業課程：兩邊記的老師不同（多位老師分組上課）" if lvl == "低" else "同一節兩邊的老師、科目不一樣"
+            # 藝才班（X12 班）專業課程老師常是「協同」：老師課表記專業課程，班級課表記主課老師（12/4 Bing 確認）
+            lvl = "低" if x["s"].startswith("專業課程") and x["cls"].endswith("12") else "高"
+            kind = "藝才班專業課程協同：班級課表只記主課老師" if lvl == "低" else "同一節兩邊的老師、科目不一樣"
             out.append((lvl, kind, where(x["cls"], x["d"], x["p"]), f"老師課表：{x['t']} {x['s']}／班級課表：{v[0]['t']} {v[0]['s']}"))
             continue
         y = same[0]
