@@ -278,6 +278,26 @@ class Scheduler:
     def free(self, cls, k):
         return k not in self.grid.get(cls, {})
 
+    def home_slots(self, c):
+        """這一班由導師上（或還沒排科任）的格子；不含不上課、本土語。"""
+        return {slot_key(dd, p) for dd in DAYS for p in PERIODS
+                if self.grid[c].get(slot_key(dd, p), {}).get("type") not in ("off", "lang")
+                and "導師" in (self.grid[c].get(slot_key(dd, p), {}).get("who") or "導師")}
+
+    def home_needs(self, c, r):
+        """導師規則：[(一組格子, 這組至少要有幾節科任)]。"""
+        home, out = self.home_slots(c), []
+        lim = rule_number(r, "節", 3 if r["block"] == "連續節數上限" else 6)
+        for dd in DAYS:
+            if r["block"] == "連續節數上限":
+                groups = [[slot_key(dd, p) for p in win] for win in run_windows(lim)]
+                out += [(g, 1) for g in groups if all(k in home for k in g)]
+            else:
+                g = [slot_key(dd, p) for p in PERIODS if slot_key(dd, p) in home]
+                if len(g) > lim:
+                    out.append((g, len(g) - lim))
+        return out
+
     def teacher_hard_block(self, t):
         out = dict(self.teacher_block.get(t, {}))
         out.update(self.duty_slots.get(t, {}))
@@ -310,6 +330,11 @@ class Scheduler:
                 self.issues.append(dict(level="錯誤", text=f"{t} 要上 {hrs} 節，但任教班級的在校時段加起來只有 {usable} 格（例如低年級下午不上課），一定排不下，請調整配課。"))
             elif usable - hrs <= 2:
                 self.issues.append(dict(level="提醒", text=f"{t} 要上 {hrs} 節，可排的時段只有 {usable} 格，幾乎沒有彈性；這位老師的「必須」不排、職務時段請盡量不要再增加。"))
+            cap = self.weekly_cap(t, rows, blocked)
+            if cap < hrs <= usable:
+                hard = any(r["level"] <= 2 and r["target"] != "導師" for r in self.on("連續節數上限") + self.on("每日節數上限"))
+                self.issues.append(dict(level="錯誤" if hard else "提醒", text=f"{t} 要上 {hrs} 節，但要守住「連續節數」「每日節數」上限的話，一週最多排 {cap} 節，"
+                                        + ("一定排不下；請調整配課（例如低年級混搭中、高年級）。" if hard else "所以一定會有幾天做不到（規則是「盡量」，仍然排得出來）。")))
             n_must = len(self.must.get(t, {}))
             if n_must > 3:
                 self.issues.append(dict(level="提醒", text=f"{t} 勾了 {n_must} 節「必須」不排，超過每人 3 節的上限。"))
@@ -329,10 +354,34 @@ class Scheduler:
             elif need > 0.85 * info["cap"] * slots:
                 self.issues.append(dict(level="提醒", text=f"{room} 使用率 {need * 100 // (info['cap'] * slots)}%，很擠，可能讓其他規則難以做到。"))
 
+    def weekly_cap(self, t, rows, blocked):
+        """守住連續節數、每日節數上限時，這位老師一週最多能排幾節科任課。"""
+        def limit(block, default):
+            return min([rule_number(r, "節", default) for r in self.on(block) if r["target"] != "導師"], default=99)
+        run, daily = limit("連續節數上限", 3), limit("每日節數上限", 6)
+        if any(is_art(a) for a in rows):
+            run = 99  # 藝才班專業課程可以連續
+        lang, total = self.lang_slots.get(t, {}), 0
+        for dd in DAYS:
+            fixed = {p for p in PERIODS if slot_key(dd, p) in lang}
+            can = [p for p in PERIODS if slot_key(dd, p) not in blocked and p not in fixed
+                   and any(self.free(a["cls"], slot_key(dd, p)) and slot_key(dd, p) not in self.subj_forbid.get(a["subject"], set())
+                           for a in rows)]
+            best = 0
+            for mask in range(1 << len(can)):
+                pick = {p for i, p in enumerate(can) if mask >> i & 1}
+                if len(pick) <= best or len(pick) + len(fixed) > max(daily, len(fixed)):
+                    continue
+                if run < 7 and any(set(w) <= pick | fixed and set(w) & pick for w in run_windows(run)):
+                    continue
+                best = len(pick)
+            total += best
+        return total
+
     def precheck_lang(self):
         """檢查「本土語預排」本身有沒有排錯：老師撞堂、排在不上課或鎖定時段、單日節數過多。"""
         d = self.d
-        lim = next((int(re.search(r"\d+", r["content"]).group()) for r in self.on("每日節數上限")), 6)
+        lim = next((int(re.search(r"\d+", r["content"]).group()) for r in self.on("每日節數上限") if r["target"] != "導師"), 6)
         base = {c: {} for c in d["classes"]}  # 只看共同時段（不含本土語自己）
         for row in d["common"]:
             grades = parse_grades(row["target"])
@@ -369,7 +418,7 @@ class Scheduler:
         block_rule = any(r["target"] in ("自然",) or r["block"] == "連堂" for r in self.on("連堂"))
         spread = self.on("同科分散")
         gap_rules = self.on("間隔天數")
-        daily = self.on("每日節數上限")
+        daily = [r for r in self.on("每日節數上限") if r["target"] != "導師"]
         walk = self.on("跑班距離")
         wish_rules = [r for r in self.on("老師不排時段") if r["level"] == 3]
         penalties = []  # (權重, 變數或運算式, 說明代碼)
@@ -542,12 +591,65 @@ class Scheduler:
                     fixed = len([k for k in self.lang_slots.get(t, {}) if k[0] == dd])  # 已預排的本土語
                     if len(xs) + fixed <= lim:
                         continue
-                    if r["level"] <= 2:
-                        m.Add(sum(xs) + fixed <= lim)
+                    if r["level"] <= 2 and not relax:
+                        # 預排本土語本身就超過時，系統只能做到「不再加課」
+                        m.Add(sum(xs) <= max(0, lim - fixed))
                     else:
                         ex = m.NewIntVar(0, 7, f"dl{t}{dd}")
                         m.Add(ex >= sum(xs) + fixed - lim)
                         penalties.append((w, ex))
+        # 連續節數上限：午休算中斷、大下課不算；含已預排的本土語
+        for r in [r for r in self.on("連續節數上限") if r["target"] != "導師"]:
+            lim = rule_number(r, "節", 3)
+            w = WEIGHT.get(r["importance"], WEIGHT["高"])
+            for t, slots in occ_teacher.items():
+                lang = self.lang_slots.get(t, {})
+                art = defaultdict(list)  # 格 → 藝才班專業課程的變數
+                for v in self.vars:
+                    if v["a"]["teacher"] == t and is_art(v["a"]):
+                        for (dd, p), x in v["singles"].items():
+                            art[slot_key(dd, p)].append(x)
+                        for (dd, p), b in v["blocks"].items():
+                            art[slot_key(dd, p)].append(b)
+                            art[slot_key(dd, p + 1)].append(b)
+                for dd in DAYS:
+                    for win in run_windows(lim):
+                        keys = [slot_key(dd, p) for p in win]
+                        if any(k not in lang and not slots.get(k) for k in keys):
+                            continue  # 有一節本來就不可能排課，不會連續
+                        fixed = len([k for k in keys if k in lang])
+                        xs = [x for k in keys if k not in lang for x in slots[k]]
+                        if not xs:
+                            continue  # 整段都是預排本土語（鎖定），系統無法調整
+                        over = []
+                        if "藝才班" in r["content"] and all(art.get(k) for k in keys):
+                            z = m.NewBoolVar("")  # 整段都是藝才班專業課程時，才可以連續
+                            for k in keys:
+                                m.Add(z <= sum(art[k]))
+                            over.append(z)
+                        if r["level"] <= 2 and not relax:
+                            m.Add(sum(xs) + fixed <= lim + sum(over))
+                        else:
+                            ex = m.NewBoolVar("")
+                            m.Add(ex >= sum(xs) + fixed - lim - sum(over))
+                            penalties.append((w, ex))
+        # 導師的連續節數、每日節數上限：靠科任課把導師的課隔開
+        for r in self.on("連續節數上限") + self.on("每日節數上限"):
+            if r["target"] != "導師":
+                continue
+            w = WEIGHT.get(r["importance"], WEIGHT["高"])
+            for c in d["classes"]:
+                hours = sum(a["hours"] for a in d["assign"] if a["cls"] == c)
+                misses, needs = [], self.home_needs(c, r)
+                for keys, need in needs:
+                    xs = [x for k in keys for x in occ_class[c].get(k, [])]
+                    miss = m.NewIntVar(0, need, "")
+                    m.Add(sum(xs) + miss >= need)
+                    misses.append(miss)
+                    penalties.append((w, miss))
+                # 必須：只有科任節數不夠隔開的班，才放寬到最少
+                if r["level"] <= 2 and not relax and misses:
+                    m.Add(sum(misses) <= max(0, sum(n for _, n in needs) - hours))
         # 跑班距離：只看到班上課的節
         self.walk_cost = {}
         if walk:
@@ -607,6 +709,16 @@ class Scheduler:
                                                  day=dd, period=q, room=a["room"], block=True))
 
 
+def run_windows(lim):
+    """連續 lim＋1 節的所有組合；上午 1–4、下午 5–7 分開算（午休算中斷）。"""
+    return [half[i:i + lim + 1] for half in ([1, 2, 3, 4], [5, 6, 7]) for i in range(len(half) - lim)]
+
+
+def is_art(a):
+    """藝才班專業課程（配課的科目寫「專業課程」）。"""
+    return str(a["subject"]).startswith("專業課程")
+
+
 def rule_subjects(r):
     return {SUBJECT_ABBR.get(x, x) for x in re.split(r"[、,，\s]+", r["target"]) if x}
 
@@ -648,7 +760,19 @@ def check(s):
             add(r, None, "已暫停（啟用＝否）")
             continue
         b = r["block"]
-        if b == "職務不排時段":
+        if r["target"] == "導師" and b in ("連續節數上限", "每日節數上限"):
+            taken, bad, short = {(l["cls"], slot_key(l["day"], l["period"])) for l in s.lessons}, [], 0
+            for c in d["classes"]:
+                needs, miss = s.home_needs(c, r), 0
+                for keys, need in needs:
+                    lack = need - len([k for k in keys if (c, k) in taken])
+                    if lack > 0:
+                        miss += lack
+                        bad.append(f"{c}導師 星期{keys[0][0]}" + ("第" + keys[0][1:] + "–" + keys[-1][1:] + "節連續上課" if b == "連續節數上限" else "超過每日節數"))
+                hours = sum(a["hours"] for a in d["assign"] if a["cls"] == c)
+                short += min(miss, max(0, sum(n for _, n in needs) - hours))
+            add(r, not bad, "所有導師都做到" if not bad else f"{len(bad)} 次沒做到，其中 {short} 次是該班科任節數不夠", bad)
+        elif b == "職務不排時段":
             bad = [f"{l['teacher']} 星期{l['day']}第{l['period']}節" for l in s.lessons
                    if slot_key(l["day"], l["period"]) in s.duty_slots.get(l["teacher"], {})]
             n_t = len(s.duty_slots)
@@ -736,15 +860,40 @@ def check(s):
             add(r, not bad, f"{asked} 格需求全部做到" if not bad else f"{asked} 格需求中有 {len(bad)} 格沒做到", bad)
         elif b == "每日節數上限":
             lim = int(re.search(r"\d+", r["content"]).group())
-            bad = []
+            bad, excused = [], []
             for t in sorted(set(by_teacher) | set(s.lang_slots)):
                 for dd in DAYS:
                     n = len([l for l in by_teacher.get(t, []) if l["day"] == dd])
                     fixed = len([k for k in s.lang_slots.get(t, {}) if k[0] == dd])
                     if n + fixed > lim:
                         note = "（全是預排本土語，系統無法調整）" if n == 0 else (f"（含預排本土語 {fixed} 節）" if fixed else "")
-                        bad.append(f"{t} 星期{dd} {n + fixed} 節{note}")
-            add(r, not bad, f"所有老師每天都在 {lim} 節以內（含本土語）" if not bad else f"{len(bad)} 人次超過", bad)
+                        text = f"{t} 星期{dd} {n + fixed} 節{note}"
+                        if n == 0:
+                            excused.append(f"例外（本土語預排）：{text}")
+                        else:
+                            bad.append(text)
+            tail = f"；另有 {len(excused)} 人次屬於例外" if excused else ""
+            add(r, not bad, (f"所有老師每天都在 {lim} 節以內（含本土語）" if not bad else f"{len(bad)} 人次超過") + tail, bad + excused)
+        elif b == "連續節數上限":
+            lim = rule_number(r, "節", 3)
+            bad, excused = [], []
+            for t in sorted(set(by_teacher) | set(s.lang_slots)):
+                lang = s.lang_slots.get(t, {})
+                mine = {slot_key(l["day"], l["period"]): l for l in by_teacher.get(t, [])}
+                for dd in DAYS:
+                    for win in run_windows(lim):
+                        keys = [slot_key(dd, p) for p in win]
+                        if not all(k in mine or k in lang for k in keys):
+                            continue
+                        text = f"{t} 星期{dd}第{win[0]}–{win[-1]}節連續上課"
+                        if all(k in lang for k in keys):
+                            excused.append(f"例外（本土語預排）：{text}")
+                        elif "藝才班" in r["content"] and all(k in mine and is_art(mine[k]) for k in keys):
+                            excused.append(f"例外（藝才班專業課程）：{text}")
+                        else:
+                            bad.append(text)
+            tail = f"；另有 {len(excused)} 次屬於例外" if excused else ""
+            add(r, not bad, (f"沒有老師連續超過 {lim} 節（午休算中斷）" if not bad else f"{len(bad)} 次連續超過 {lim} 節") + tail, bad + excused)
         elif b == "跑班距離":
             moves, bad = 0, []
             for t, ls in by_teacher.items():
@@ -849,7 +998,7 @@ def run(data, src_name, time_limit=60, log=print):
     ok = s.solve(time_limit)
     if not ok:
         log("照規則排不出來，改用「放寬老師時段」再試一次，找出卡住的地方…")
-        s.issues.append(dict(level="錯誤", text="照全部規則排不出來；下面的課表是放寬「老師不排時段（必須）」與「職務」後的結果；被迫排進去的格子列在規則體檢的 R01、R12。"))
+        s.issues.append(dict(level="錯誤", text="照全部規則排不出來；下面的課表是放寬「老師不排時段（必須）」「職務」「每日節數」「連續節數」後的結果；沒做到的地方列在規則體檢（R01、R12、R14、R21、R22）。"))
         ok = s.solve(time_limit, relax=True)
     log(s.solve_info)
     if not ok:
